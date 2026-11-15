@@ -1,726 +1,277 @@
-/**
- * socket-handler.js
- * Multiplayer client
- * UI Refactoring v2 - Complete rewrite
- */
-
-//======================================================
-// CONFIGURAZIONE
-//======================================================
-
+/* Multiplayer adapter for the existing Nineteen10 board. */
 const BACKEND_URL = 'https://nineteen10-backend.onrender.com';
-
-
-//======================================================
-// VARIABILI GLOBALI
-//======================================================
-
 let socket = null;
-
 let currentRoomId = null;
 let currentPlayerId = null;
 let currentPlayerRole = null;
-
 let isConnected = false;
-
 let myHand = [];
+let lastDrawnCardValue = null;
 
+const ROLE_ORDER = ['alpha', 'beta', 'lambda', 'delta'];
+const ROLE_DISPLAY_NAMES = { alpha: 'α', beta: 'β', lambda: 'λ', delta: 'δ' };
+const PANEL_BY_SEAT = ['Player1', 'Player2', 'Player3'];
+const SUITS = ['picche', 'fiori', 'quadri', 'cuori'];
+const SUIT_CODES = { picche: 'P', fiori: 'F', quadri: 'Q', cuori: 'C' };
+const CARD_NAMES = ['', 'uno', 'due', 'tre', 'quattro', 'cinque', 'sei', 'sette', 'otto', 'nove', 'dieci'];
 
-//======================================================
-// COSTANTI UI
-//======================================================
-
-const ROLE_ORDER = [
-    "alpha",
-    "beta",
-    "lambda",
-    "delta"
-];
-
-const RELATIVE_PANELS = [
-    "Player1",
-    "Player2",
-    "Player3"
-];
-
-const ROLE_DISPLAY_NAMES = {
-    "alpha": "α",
-    "beta": "β",
-    "lambda": "λ",
-    "delta": "δ"
-};
-
-
-//======================================================
-// CACHE DOM - LAZY INITIALIZATION
-//======================================================
-
-// Inizializza i pannelli SOLO quando servono (non al caricamento del modulo)
-function getPlayerPanels() {
-    return {
-        Player1: document.getElementById("Player1"),
-        Player2: document.getElementById("Player2"),
-        Player3: document.getElementById("Player3")
-    };
+function cardDetails(value) {
+    const numberValue = Number(value);
+    if (!Number.isInteger(numberValue) || numberValue < 1 || numberValue > 40) return null;
+    const suit = SUITS[Math.floor((numberValue - 1) / 10)];
+    const number = ((numberValue - 1) % 10) + 1;
+    return { seme: suit, numero: number, img: `js/img/${CARD_NAMES[number]}${SUIT_CODES[suit]}.GIF` };
 }
 
-
-//======================================================
-// MAPPING RUOLI -> PANNELLI (COORDINAMENTO POSIZIONI)
-//======================================================
-
-/**
- * Mappa il ruolo di un altro giocatore al pannello relativo
- * Basato sulla posizione circolare dei ruoli
- * 
- * Se otherRole === currentPlayerRole, NON lo renderizziamo qui
- * (il giocatore corrente ha il suo pannello alpha fisso)
- */
-function getPlayerElement(myRole, otherRole) {
-    if (!myRole || !otherRole) return null;
-
-    // Se è lo stesso ruolo (il giocatore stesso), ritorna null
-    // Il giocatore corrente NON va renderizzato nei pannelli avversari
-    if (myRole === otherRole) return null;
-
-    const myIndex = ROLE_ORDER.indexOf(myRole);
-    const otherIndex = ROLE_ORDER.indexOf(otherRole);
-
-    if (myIndex < 0 || otherIndex < 0) {
-        console.error(`❌ getPlayerElement: ruolo non valido - myRole=${myRole}, otherRole=${otherRole}`);
-        return null;
-    }
-
-    // Calcolo posizione relativa in senso orario
-    const relativeSeat = (otherIndex - myIndex + ROLE_ORDER.length) % ROLE_ORDER.length;
-
-    // relativeSeat = 0 -> è il giocatore stesso (dovrebbe già essere gestito sopra)
-    // relativeSeat 1..3 -> i tre avversari (sinistra, sopra, destra)
-    if (relativeSeat < 1 || relativeSeat > 3) {
-        console.error(`❌ getPlayerElement: relativeSeat fuori range - relativeSeat=${relativeSeat} (myRole=${myRole}, otherRole=${otherRole})`);
-        return null;
-    }
-
-    const playerPanels = getPlayerPanels();
-    const panelKey = RELATIVE_PANELS[relativeSeat - 1];
-    const panel = playerPanels[panelKey];
-
-    if (!panel) {
-        console.error(`❌ getPlayerElement: pannello non trovato - panelKey=${panelKey}, relativeSeat=${relativeSeat}`);
-    }
-
-    return panel;
-}
-
-
-//======================================================
-// UTILITY UI - ACCESSO AGLI ELEMENTI
-//======================================================
-
-/**
- * Ottiene l'elemento nome giocatore da un pannello
- */
-function getPlayerNameElement(panel) {
-    if (!panel) return null;
-    return panel.querySelector(".plname");
-}
-
-
-/**
- * Ottiene tutte le immagini delle carte (SOLO .retro) da un pannello
- * FIX: Seleziona SOLO le carte .retro, non tutte le immagini
- */
-function getPlayerCards(panel) {
-    if (!panel) return [];
-    return panel.querySelectorAll("img.retro");
-}
-
-
-/**
- * Ottiene il prefisso della carta in base al ruolo
- * (per accedere agli elementi <img name="pl{prefix}_{n}">)
- */
-function getCardImagePrefix(role) {
-    switch (role) {
-        case 'beta': return '2';
-        case 'lambda': return '3';
-        case 'delta': return '4';
-        default: return '';
-    }
-}
-
-
-//======================================================
-// UTILITY UI - MANIPOLAZIONE ELEMENTI
-//======================================================
-
-/**
- * Pulisce completamente un pannello avversario
- * (nasconde tutte le carte .retro e il nome)
- * 
- * FIX: Usa querySelectorAll("img.retro") NON querySelectorAll("img")
- * Questo assicura che solo le carte vengano nascoste, non altre immagini
- */
-function clearOpponentPanel(panel) {
-    if (!panel) return;
-
-    // Nascondi il nome
-    const name = getPlayerNameElement(panel);
-    if (name) {
-        name.textContent = "";
-    }
-
-    // Nascondi SOLO le immagini con classe .retro
-    // FIX: querySelectorAll("img.retro") NON querySelectorAll("img")
-    const cards = panel.querySelectorAll("img.retro");
-    cards.forEach(card => {
-        card.style.display = "none";
-        card.style.opacity = "1";
-    });
-}
-
-
-/**
- * Mostra i dorsi delle carte (numero specificato)
- * Utilizzato per gli avversari di cui non conosciamo le carte
- */
-function showCardBacks(panel, handSize) {
-    if (!panel) return;
-
-    const cards = getPlayerCards(panel);
-
-    cards.forEach((card, index) => {
-        if (index < handSize) {
-            card.style.display = "block";
-            card.style.opacity = "1";
-        } else {
-            card.style.display = "none";
-        }
-    });
-}
-
-
-/**
- * Aggiorna il nome del giocatore in un pannello
- */
-function updatePlayerName(panel, playerName, playerRole) {
-    if (!panel) return;
-
-    const nameElement = getPlayerNameElement(panel);
-    if (nameElement) {
-        const roleSymbol = ROLE_DISPLAY_NAMES[playerRole] || playerRole;
-        nameElement.textContent = `${playerName} (${roleSymbol})`;
-    }
-}
-
-
-/**
- * Effetto visivo: anima la selezione di una carta
- */
-function animateCardSelection(panel, index) {
-    const cards = getPlayerCards(panel);
-    if (cards[index]) {
-        cards[index].style.opacity = '0.5';
-        setTimeout(() => {
-            cards[index].style.opacity = '1';
-        }, 300);
-    }
-}
-
-
-//======================================================
-// SOCKET.IO INITIALIZATION & EVENTS
-//======================================================
-
-/**
- * Inizializza la connessione Socket.io
- */
-function initializeSocket() {
-    socket = io(BACKEND_URL, {
-        reconnection: true,
-        reconnectionDelay: 1000,
-        reconnectionDelayMax: 5000,
-        reconnectionAttempts: 5
-    });
-
-    // Evento: Connessione riuscita
-    socket.on('connect', () => {
-        console.log('✅ Connesso al server multiplayer');
-        isConnected = true;
-        updateConnectionStatus(true);
-    });
-
-    // Evento: Disconnessione
-    socket.on('disconnect', () => {
-        console.log('❌ Disconnesso dal server');
-        isConnected = false;
-        updateConnectionStatus(false);
-    });
-
-    // Evento: Giocatore si unisce alla stanza
-    socket.on('player-joined', (data) => {
-        console.log(`✅ ${data.playerName} (${data.role}) si è unito al gioco`);
-        console.log('📊 Stato pubblico ricevuto:', data.publicState);
-        updatePlayerList(data.publicState);
-        showNotification(`${data.playerName} si è unito al gioco`);
-        // Renderizza gli avversari visibili in questa stanza
-        renderPlayers(data.publicState);
-    });
-
-    // Evento: Giocatore esce dalla stanza
-    socket.on('player-left', (data) => {
-        console.log(`❌ ${data.playerName} ha lasciato il gioco`);
-        console.log('📊 Stato pubblico ricevuto:', data.publicState);
-        updatePlayerList(data.publicState);
-        showNotification(`${data.playerName} ha lasciato il gioco`);
-        renderPlayers(data.publicState);
-    });
-
-    // Evento: Il gioco è pronto per iniziare
-    socket.on('ready-to-start', (data) => {
-        console.log(data.message);
-        showNotification('🎮 Tutti i giocatori sono pronti! Il gioco può iniziare.');
-        enableStartButton();
-    });
-
-    // Evento: Il gioco è iniziato
-    socket.on('game-started', (data) => {
-        console.log('🎮 Il gioco è iniziato!');
-        currentRound = data.currentRound;
-        showNotification('Il gioco è iniziato!');
-        // Nascondi il pannello di setup, mostra il gioco
-        document.getElementById('game-setup-panel').style.display = 'none';
-        document.getElementById('game-board').style.display = 'block';
-    });
-
-    // Evento: Un altro giocatore ha estratto una carta
-    socket.on('card-drawn-by-player', (data) => {
-        console.log(`${data.playerName} (${data.playerRole}) ha estratto una carta`);
-        showNotification(`${data.playerName} ha estratto una carta`);
-        updateDeckSize(data.deckSize);
-        animateCardDrawnByOpponent(data.playerRole);
-    });
-
-    // Evento: Un altro giocatore ha sostituito una carta
-    socket.on('card-substituted-by-player', (data) => {
-        console.log(`${data.playerName} ha sostituito una carta in posizione ${data.position}`);
-        animateCardSubstitutedByOpponent(data.playerRole, data.position);
-    });
-
-    // Gestione errori
-    socket.on('error', (error) => {
-        console.error('❌ Errore Socket.io:', error);
-        showNotification(`Errore: ${error}`, 'error');
-    });
-}
-
-
-//======================================================
-// SOCKET.IO EMITTERS
-//======================================================
-
-/**
- * Unisce il giocatore a una stanza di gioco
- */
-function joinGame(playerName) {
-    if (!isConnected) {
-        showNotification('Non connesso al server', 'error');
-        return;
-    }
-
-    // Legge il roomId dall'input HTML o ne genera uno
-    const roomIdInput = document.getElementById('room-id');
-    if (roomIdInput && roomIdInput.value.trim()) {
-        currentRoomId = roomIdInput.value.trim();
-    } else {
-        currentRoomId = 'room-' + Math.random().toString(36).substr(2, 9);
-        if (roomIdInput) {
-            roomIdInput.value = currentRoomId;
-            roomIdInput.disabled = true;
-        }
-    }
-
-    console.log(`Tentativo di join alla stanza: ${currentRoomId}`);
-
-    socket.emit('join-room', {
-        roomId: currentRoomId,
-        playerName: playerName
-    }, (response) => {
-        if (response.success) {
-            currentPlayerId = response.playerId;
-            currentPlayerRole = response.role;
-            console.log(`✅ Ti sei unito al gioco come ${response.role}`);
-            showNotification(`Sei entrato come ${response.role}`);
-            updateGameState(response.gameState);
-            disableJoinUI();
-        } else {
-            console.error('❌ Errore join:', response.message);
-            showNotification(`Errore: ${response.message}`, 'error');
-        }
-    });
-}
-
-
-/**
- * Inizia il gioco
- */
-function startGame() {
-    if (!isConnected) {
-        showNotification('Non connesso al server', 'error');
-        return;
-    }
-
-    socket.emit('start-game', {}, (response) => {
-        if (response.success) {
-            console.log('✅ Gioco avviato');
-        } else {
-            console.error('❌ Errore start-game:', response.message);
-            showNotification(`Errore: ${response.message}`, 'error');
-        }
-    });
-}
-
-
-/**
- * Estrae una carta dal mazzo
- */
-function drawCard() {
-    if (!isConnected) {
-        showNotification('Non connesso al server', 'error');
-        return;
-    }
-
-    socket.emit('draw-card', {}, (response) => {
-        if (response.success) {
-            console.log(`✅ Hai estratto: ${response.card}`);
-            showNotification(`Hai estratto la carta: ${response.card}`);
-
-            // Mostra la carta SOLO a questo giocatore
-            displayMyCard(response.card);
-
-            // Aggiorna la mano locale
-            myHand = response.playerHand;
-            updateMyHand(response.playerHand);
-        } else {
-            console.error('❌ Errore draw-card:', response.message);
-            showNotification(`Errore: ${response.message}`, 'error');
-        }
-    });
-}
-
-
-/**
- * Sostituisce una carta in mano
- */
-function substituteCard(cardPosition, newCard) {
-    if (!isConnected) {
-        showNotification('Non connesso al server', 'error');
-        return;
-    }
-
-    socket.emit('substitute-card', {
-        cardPosition: cardPosition,
-        newCard: newCard
-    }, (response) => {
-        if (response.success) {
-            console.log(`✅ Carta sostituita in posizione ${cardPosition}`);
-            myHand = response.playerHand;
-            updateMyHand(response.playerHand);
-        } else {
-            console.error('❌ Errore substitute-card:', response.message);
-            showNotification(`Errore: ${response.message}`, 'error');
-        }
-    });
-}
-
-
-/**
- * Richiede lo stato completo del gioco
- */
-function requestGameState() {
-    if (!isConnected) return;
-
-    socket.emit('get-game-state', {}, (response) => {
-        if (response.success) {
-            updateGameState(response.gameState);
-        }
-    });
-}
-
-
-//======================================================
-// GAME STATE MANAGEMENT
-//======================================================
-
-/**
- * Aggiorna lo stato completo del gioco
- */
-function updateGameState(gameState) {
-    if (!gameState) return;
-
-    console.log('📊 Stato gioco aggiornato:', gameState);
-
-    // Aggiorna il round corrente
-    if (typeof gameState.currentRound !== 'undefined') {
-        currentRound = gameState.currentRound;
-    }
-
-    // Mostra la mano del giocatore corrente
-    if (gameState.myPlayer) {
-        currentPlayerRole = gameState.myPlayer.role;
-        myHand = gameState.myPlayer.hand;
-        updateMyHand(gameState.myPlayer.hand);
-
-        const youElement = document.getElementById('YOU');
-        if (youElement) {
-            youElement.innerText = `${gameState.myPlayer.name} (${ROLE_DISPLAY_NAMES[gameState.myPlayer.role] || gameState.myPlayer.role})`;
-        }
-    }
-
-    // Renderizza gli altri giocatori
-    if (gameState.otherPlayers && gameState.otherPlayers.length > 0) {
-        console.log('📋 otherPlayers trovati, renderizzando...');
-        renderPlayers(gameState);
-    }
-
-    // Aggiorna il mazzo
-    if (typeof gameState.deckSize !== 'undefined') {
-        updateDeckSize(gameState.deckSize);
-    }
-}
-
-
-//======================================================
-// UI RENDERING (UNIFIED LAYER)
-//======================================================
-
-/**
- * UNICO PUNTO DI RENDER: Renderizza TUTTI i giocatori nella UI
- * 
- * Questo è l'UNICO metodo che gestisce la visualizzazione dei giocatori.
- * Riceve i dati di stato (gameState o publicState) e:
- * 1. Pulisce tutti i pannelli avversari
- * 2. Renderizza ogni giocatore AVVERSARIO nel pannello appropriato
- * 3. NON renderizza il giocatore corrente (che rimane nel pannello alpha fisso)
- */
-function renderPlayers(stateData) {
-    if (!currentPlayerRole) {
-        console.warn('⚠️ renderPlayers: ruolo del giocatore non impostato');
-        return;
-    }
-
-    // Estrai l'array dei giocatori da gameState o publicState
-    let allPlayers = [];
-    if (stateData.otherPlayers) {
-        // Viene da gameState (singolo giocatore)
-        allPlayers = stateData.otherPlayers;
-        console.log('📋 Usando otherPlayers da gameState');
-    } else if (stateData.players) {
-        // Viene da publicState (tutti i giocatori)
-        allPlayers = stateData.players;
-        console.log('📋 Usando players da publicState');
-    }
-
-    // Filtra: renderizza SOLO i giocatori che NON sono il giocatore corrente
-    let playersToRender = allPlayers.filter(p => p.role !== currentPlayerRole);
-
-    console.log(`🎨 Rendering: ${playersToRender.length} avversari da renderizzare (su ${allPlayers.length} totali)`);
-    console.log('📌 Giocatori da renderizzare:', playersToRender.map(p => `${p.name}(${p.role})`).join(', '));
-
-    // Recupera i pannelli (lazy)
-    const playerPanels = getPlayerPanels();
-
-    // Step 1: Pulisci completamente i tre pannelli avversari
-    [playerPanels.Player1, playerPanels.Player2, playerPanels.Player3].forEach((panel, idx) => {
-        if (!panel) {
-            console.error(`❌ Pannello non trovato: Player${idx + 1}`);
-            return;
-        }
-        clearOpponentPanel(panel);
-    });
-
-    // Step 2: Renderizza ogni giocatore avversario
-    playersToRender.forEach(player => {
-        console.log(`  📍 Renderizzando ${player.name} (${player.role})...`);
-
-        // Ottieni il pannello corretto per questo giocatore
-        const panel = getPlayerElement(currentPlayerRole, player.role);
-        if (!panel) {
-            console.warn(`⚠️ Pannello non trovato per ruolo: ${player.role}`);
-            return;
-        }
-
-        // Aggiorna il nome del giocatore nel pannello
-        updatePlayerName(panel, player.name, player.role);
-
-        // Mostra le carte (dorsi) in base alla dimensione della mano
-        const handSize = player.handSize || 0;
-        showCardBacks(panel, handSize);
-
-        console.log(`  ✅ ${player.name} (${player.role}) renderizzato con ${handSize} carte`);
-    });
-}
-
-
-/**
- * Aggiorna la mano del giocatore corrente (carte visibili solo a lui)
- */
 function updateMyHand(hand) {
-    if (!hand || !Array.isArray(hand)) {
-        console.warn('⚠️ updateMyHand: mano non valida');
-        return;
-    }
+    if (!Array.isArray(hand)) return;
+    myHand = hand.slice();
+    window.myHand = myHand;
 
-    console.log('🎴 La tua mano aggiornata:', hand);
-
-    for (let i = 0; i < hand.length; i++) {
-        const imgElement = document.querySelector(`img[name="plx${i + 1}"]`);
-        if (imgElement) {
-            imgElement.dataset.card = hand[i];
-            imgElement.title = `Carta: ${hand[i]}`;
+    // A draw temporarily gives the player five cards. Show the original four
+    // until the player chooses which one to replace.
+    const visibleHand = hand.slice(0, 4);
+    visibleHand.forEach((value, index) => {
+        const card = cardDetails(value);
+        const image = document.querySelector(`img[name="plx${index + 1}"]`);
+        if (!card || !image) return;
+        image.src = card.img;
+        image.dataset.card = String(value);
+        image.title = `Carta: ${value}`;
+        if (typeof pl1 !== 'undefined') {
+            pl1[index] = { seme: card.seme, numero: card.numero, img: card.img, scartato: '' };
         }
+    });
+    const scoreLabel = document.getElementById('YOU');
+    if (scoreLabel && visibleHand.length === 4) {
+        const total = visibleHand.reduce((sum, value) => sum + cardDetails(value).numero, 0);
+        scoreLabel.textContent = `${scoreLabel.textContent.split(' ')[0]} ${total}`;
     }
 }
 
+function setPendingCard(value) {
+    lastDrawnCardValue = value == null ? null : Number(value);
+    window.lastDrawnCardValue = lastDrawnCardValue;
+    const card = cardDetails(lastDrawnCardValue);
+    const image = document.getElementById('youestraz');
+    if (!card || !image) return;
+    image.src = card.img;
+    image.dataset.card = String(lastDrawnCardValue);
+    image.title = `Carta estratta: ${lastDrawnCardValue}`;
+    image.style.visibility = 'visible';
+    image.style.opacity = '1';
+    if (typeof seed !== 'undefined') seed = card.seme;
+    if (typeof num !== 'undefined') num = card.numero;
+}
 
-/**
- * Mostra la carta estratta dal giocatore corrente
- */
-function displayMyCard(cardNumber) {
-    const youestraElement = document.getElementById('youestraz');
-    if (youestraElement) {
-        youestraElement.dataset.card = cardNumber;
-        youestraElement.title = `Carta estratta: ${cardNumber}`;
-        youestraElement.style.opacity = '1';
-        
-        // Fade out dopo 2 secondi
-        setTimeout(() => {
-            youestraElement.style.opacity = '0.5';
-        }, 2000);
+function updateConnectionStatus(connected) {
+    isConnected = connected;
+    const status = document.getElementById('connection-status');
+    if (status) {
+        status.textContent = connected ? '🟢 Connesso' : '🔴 Disconnesso';
+        status.style.color = connected ? 'green' : 'red';
     }
 }
 
-
-/**
- * Anima l'estrazione di una carta da parte di un avversario
- */
-function animateCardDrawnByOpponent(playerRole) {
-    const panel = getPlayerElement(currentPlayerRole, playerRole);
-    if (panel) {
-        panel.style.opacity = '0.7';
-        setTimeout(() => {
-            panel.style.opacity = '1';
-        }, 300);
-    }
-}
-
-
-/**
- * Anima la sostituzione di una carta da parte di un avversario
- */
-function animateCardSubstitutedByOpponent(playerRole, position) {
-    const panel = getPlayerElement(currentPlayerRole, playerRole);
-    if (!panel) return;
-
-    const cards = getPlayerCards(panel);
-    if (cards[position]) {
-        animateCardSelection(panel, position);
-    }
-}
-
-
-//======================================================
-// SUPPORT UI FUNCTIONS
-//======================================================
-
-/**
- * Aggiorna la lista dei giocatori in attesa (pannello di setup)
- */
-function updatePlayerList(publicState) {
-    console.log('🎮 Giocatori nella stanza:', publicState.players);
-
-    const playersWaitingDiv = document.getElementById('players-waiting');
-    if (playersWaitingDiv) {
-        let html = `<p><strong>Giocatori connessi: ${publicState.playerCount || 0}/4</strong></p>`;
-        publicState.players.forEach(p => {
-            const roleSymbol = ROLE_DISPLAY_NAMES[p.role] || p.role;
-            html += `<p>• ${p.name} (${roleSymbol})</p>`;
-        });
-        playersWaitingDiv.innerHTML = html;
-    }
-}
-
-
-/**
- * Aggiorna la visualizzazione della dimensione del mazzo
- */
-function updateDeckSize(size) {
-    console.log(`📚 Carte rimaste nel mazzo: ${size}`);
-    // Opzionale: implementare visualizzazione numero carte rimaste
-}
-
-
-/**
- * Mostra una notifica all'utente
- */
 function showNotification(message, type = 'info') {
     console.log(`[${type.toUpperCase()}] ${message}`);
-    // Implementazione di notifiche visive (toast, alert, ecc.)
-    // Attualmente solo logging
 }
 
+function getPlayerElement(otherRole) {
+    const myIndex = ROLE_ORDER.indexOf(currentPlayerRole);
+    const otherIndex = ROLE_ORDER.indexOf(otherRole);
+    if (myIndex < 0 || otherIndex < 0 || myIndex === otherIndex) return null;
+    return document.getElementById(PANEL_BY_SEAT[(otherIndex - myIndex + 4) % 4 - 1]);
+}
 
-/**
- * Aggiorna lo stato della connessione nella UI
- */
-function updateConnectionStatus(isConnected) {
-    const statusElement = document.getElementById('connection-status');
-    if (statusElement) {
-        statusElement.innerText = isConnected ? '🟢 Connesso' : '🔴 Disconnesso';
-        statusElement.style.color = isConnected ? 'green' : 'red';
+function renderPlayers(state) {
+    if (!currentPlayerRole || !state) return;
+    const players = state.players || state.otherPlayers || [];
+    PANEL_BY_SEAT.forEach(id => {
+        const panel = document.getElementById(id);
+        if (!panel) return;
+        const name = panel.querySelector('.plname');
+        if (name) name.textContent = '';
+        panel.querySelectorAll('img.retro').forEach(image => { image.style.display = 'none'; image.style.opacity = '1'; });
+    });
+    players.filter(player => player.role !== currentPlayerRole).forEach(player => {
+        const panel = getPlayerElement(player.role);
+        if (!panel) return;
+        const name = panel.querySelector('.plname');
+        if (name) name.textContent = `${player.name} (${ROLE_DISPLAY_NAMES[player.role] || player.role})`;
+        panel.querySelectorAll('img.retro').forEach((image, index) => {
+            image.style.display = index < (player.handSize || 0) ? 'block' : 'none';
+        });
+    });
+}
+
+function updatePlayerList(state) {
+    const target = document.getElementById('players-waiting');
+    if (!target || !state) return;
+    const players = state.players || [];
+    target.innerHTML = `<p><strong>Giocatori connessi: ${state.playerCount || players.length}/4</strong></p>` +
+        players.map(player => `<p>• ${player.name} (${ROLE_DISPLAY_NAMES[player.role] || player.role})</p>`).join('');
+    renderPlayers(state);
+}
+
+function updateGameState(state) {
+    if (!state) return;
+    if (state.myPlayer) {
+        currentPlayerRole = state.myPlayer.role;
+        updateMyHand(state.myPlayer.hand || []);
+        setPendingCard(state.myPlayer.pendingCard);
+        const label = document.getElementById('YOU');
+        if (label) label.textContent = `${state.myPlayer.name} (${ROLE_DISPLAY_NAMES[state.myPlayer.role] || state.myPlayer.role})`;
     }
+    renderPlayers(state);
 }
 
-
-/**
- * Disabilita i controlli di join
- */
-function disableJoinUI() {
-    const joinButton = document.getElementById('join-button');
-    const playerNameInput = document.getElementById('player-name');
-    if (joinButton) joinButton.disabled = true;
-    if (playerNameInput) playerNameInput.disabled = true;
+function requestGameState() {
+    if (!socket || !isConnected || !currentPlayerId) return;
+    socket.emit('get-game-state', {}, response => {
+        if (response && response.success) updateGameState(response.gameState);
+    });
 }
 
-
-/**
- * Abilita il pulsante di start
- */
-function enableStartButton() {
-    const startButton = document.getElementById('start-button');
-    if (startButton) startButton.disabled = false;
-}
-
-
-//======================================================
-// WINDOW LOAD EVENT
-//======================================================
-
-/**
- * Inizializzazione quando la pagina carica
- */
-window.addEventListener('load', () => {
-    console.log('📡 Inizializzazione Socket.io...');
-    initializeSocket();
-
-    // Se c'è un roomId nell'URL, lo carica automaticamente
-    const params = new URLSearchParams(window.location.search);
-    const roomIdFromUrl = params.get('room');
-    if (roomIdFromUrl) {
-        const roomIdInput = document.getElementById('room-id');
-        if (roomIdInput) {
-            roomIdInput.value = roomIdFromUrl;
-            roomIdInput.disabled = true;
+function joinGame(playerName) {
+    if (!socket || !isConnected) {
+        showNotification('Non connesso al server', 'error');
+        return;
+    }
+    const input = document.getElementById('room-id');
+    currentRoomId = (input && input.value.trim()) || currentRoomId;
+    socket.emit('join-room', { roomId: currentRoomId, playerName }, response => {
+        if (!response || !response.success) {
+            showNotification(`Errore: ${response ? response.message : 'risposta non valida'}`, 'error');
+            return;
         }
+        currentPlayerId = response.playerId;
+        currentPlayerRole = response.role;
+        updateGameState(response.gameState);
+        const join = document.getElementById('join-button');
+        const name = document.getElementById('player-name');
+        if (join) join.disabled = true;
+        if (name) name.disabled = true;
+    });
+}
+
+function startGame() {
+    if (!socket || !isConnected) return showNotification('Non connesso al server', 'error');
+    socket.emit('start-game', {}, response => {
+        if (!response || !response.success) showNotification(`Errore: ${response ? response.message : 'risposta non valida'}`, 'error');
+    });
+}
+
+function drawCard() {
+    if (!socket || !isConnected || !currentPlayerId) return showNotification('Non connesso al server', 'error');
+    if (lastDrawnCardValue !== null) return showNotification('Sostituisci prima la carta che hai pescato', 'error');
+    socket.emit('draw-card', {}, response => {
+        if (!response || !response.success) {
+            showNotification(`Errore: ${response ? response.message : 'risposta non valida'}`, 'error');
+            return;
+        }
+        setPendingCard(response.card);
+        updateMyHand(response.playerHand);
+        const deck = document.getElementById('mazzos');
+        if (deck) deck.dataset.deckSize = response.deckSize == null ? '' : response.deckSize;
+    });
+}
+
+function substituteCard(cardPosition, newCard) {
+    if (!socket || !isConnected || !currentPlayerId) return showNotification('Non connesso al server', 'error');
+    if (lastDrawnCardValue === null) return showNotification('Pesca una carta prima di sostituirne una', 'error');
+    socket.emit('substitute-card', { cardPosition, newCard: lastDrawnCardValue }, response => {
+        if (!response || !response.success) {
+            showNotification(`Errore: ${response ? response.message : 'risposta non valida'}`, 'error');
+            return;
+        }
+        updateMyHand(response.playerHand);
+        lastDrawnCardValue = null;
+        window.lastDrawnCardValue = null;
+        const drawnImage = document.getElementById('youestraz');
+        if (drawnImage) drawnImage.style.visibility = 'hidden';
+        // Keep the legacy game model in step with the authoritative server hand.
+        const chosen = response.playerHand[cardPosition];
+        const card = cardDetails(chosen);
+        if (card && typeof pl1 !== 'undefined') pl1[cardPosition] = { seme: card.seme, numero: card.numero, img: card.img, scartato: '' };
+    });
+}
+
+function initializeSocket() {
+    if (typeof io !== 'function') return;
+    socket = io(BACKEND_URL, { reconnection: true, reconnectionDelay: 1000, reconnectionDelayMax: 5000, reconnectionAttempts: 5 });
+    socket.on('connect', () => {
+        updateConnectionStatus(true);
+        // Socket.IO may reconnect; restore membership and authoritative state.
+        if (currentRoomId && currentPlayerId) {
+            const playerName = document.getElementById('player-name')?.value.trim();
+            if (playerName) joinGame(playerName);
+        }
+    });
+    socket.on('disconnect', () => updateConnectionStatus(false));
+    socket.on('player-joined', data => {
+        updatePlayerList(data.publicState);
+        showNotification(`${data.playerName} si è unito al gioco`);
+    });
+    socket.on('player-left', data => {
+        updatePlayerList(data.publicState);
+        showNotification(`${data.playerName} ha lasciato il gioco`);
+    });
+    socket.on('ready-to-start', () => {
+        const button = document.getElementById('start-button');
+        if (button) button.disabled = false;
+    });
+    socket.on('game-started', data => {
+        if (typeof currentRound !== 'undefined') currentRound = data.currentRound;
+        const setup = document.getElementById('game-setup-panel');
+        const board = document.getElementById('game-board');
+        if (setup) setup.style.display = 'none';
+        if (board) board.style.display = 'block';
+        requestGameState();
+    });
+    socket.on('card-drawn-by-player', data => {
+        const panel = getPlayerElement(data.playerRole);
+        if (panel) {
+            panel.style.opacity = '0.65';
+            setTimeout(() => { panel.style.opacity = '1'; }, 300);
+        }
+        if (data.deckSize != null) updateDeckSize(data.deckSize);
+    });
+    socket.on('card-substituted-by-player', data => {
+        const panel = getPlayerElement(data.playerRole);
+        const cards = panel && panel.querySelectorAll('img.retro');
+        const image = cards && cards[data.position];
+        if (image) {
+            image.style.opacity = '0.5';
+            setTimeout(() => { image.style.opacity = '1'; }, 300);
+        }
+        // Refresh public hand counts/state after the opponent's action.
+        requestGameState();
+    });
+    socket.on('connect_error', error => showNotification(`Errore di connessione: ${error.message}`, 'error'));
+}
+
+function updateDeckSize(size) {
+    const deck = document.getElementById('mazzos');
+    if (deck && size != null) deck.dataset.deckSize = String(size);
+}
+
+window.addEventListener('load', () => {
+    initializeSocket();
+    const params = new URLSearchParams(window.location.search);
+    const roomInput = document.getElementById('room-id');
+    const roomFromUrl = params.get('room');
+    if (roomFromUrl && roomInput) {
+        roomInput.value = roomFromUrl;
+        roomInput.disabled = true;
     }
+
+    // The existing HTML keeps its single-player inline click handlers. Replace
+    // only these entry points so the original board continues to be used.
+    window.estrai = drawCard;
+    window.sostituzione = position => {
+        const index = Number(position) - 1;
+        if (index < 0 || index > 3 || lastDrawnCardValue === null) return;
+        substituteCard(index, lastDrawnCardValue);
+    };
 });
